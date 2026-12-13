@@ -1,0 +1,61 @@
+filename,confidence,actual_count,predicted_count,absolute_error
+bus.jpg,0.25,4,4,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (1).png,0.25,9,9,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (2).png,0.25,2,1,1
+Gemini_Generated_Image_80cpjg80cpjg80cp (3).png,0.25,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (4).png,0.25,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (5).png,0.25,7,4,3
+Gemini_Generated_Image_80cpjg80cpjg80cp (6).png,0.25,11,11,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (7).png,0.25,2,2,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (8).png,0.25,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp.png,0.25,4,4,0
+Gemini_Generated_Image_yf9z4dyf9z4dyf9z.png,0.25,9,7,2
+Modern Warehouse Team Portrait.png,0.25,3,3,0
+pexels-iban-lopez-luna-2159602676-37785848.jpg,0.25,5,4,1
+pexels-tiger-lily-4480983.jpg,0.25,3,3,0
+pexels-tiger-lily-4481258.jpg,0.25,3,3,0
+pexels-tiger-lily-4483558.jpg,0.25,3,3,0
+pexels-tiger-lily-4487383.jpg,0.25,2,2,0
+pexels-tima-miroshnichenko-6169668.jpg,0.25,2,2,0
+pexels-willians-huerta-2157111846-36398150.jpg,0.25,1,0,1
+Warehouse Team of Ten at Work.png,0.25,10,10,0
+bus.jpg,0.5,4,4,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (1).png,0.5,9,9,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (2).png,0.5,2,1,1
+Gemini_Generated_Image_80cpjg80cpjg80cp (3).png,0.5,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (4).png,0.5,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (5).png,0.5,7,3,4
+Gemini_Generated_Image_80cpjg80cpjg80cp (6).png,0.5,11,11,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (7).png,0.5,2,2,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (8).png,0.5,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp.png,0.5,4,4,0
+Gemini_Generated_Image_yf9z4dyf9z4dyf9z.png,0.5,9,7,2
+Modern Warehouse Team Portrait.png,0.5,3,3,0
+pexels-iban-lopez-luna-2159602676-37785848.jpg,0.5,5,4,1
+pexels-tiger-lily-4480983.jpg,0.5,3,3,0
+pexels-tiger-lily-4481258.jpg,0.5,3,2,1
+pexels-tiger-lily-4483558.jpg,0.5,3,1,2
+pexels-tiger-lily-4487383.jpg,0.5,2,2,0
+pexels-tima-miroshnichenko-6169668.jpg,0.5,2,2,0
+pexels-willians-huerta-2157111846-36398150.jpg,0.5,1,0,1
+Warehouse Team of Ten at Work.png,0.5,10,10,0
+bus.jpg,0.7,4,3,1
+Gemini_Generated_Image_80cpjg80cpjg80cp (1).png,0.7,9,8,1
+Gemini_Generated_Image_80cpjg80cpjg80cp (2).png,0.7,2,1,1
+Gemini_Generated_Image_80cpjg80cpjg80cp (3).png,0.7,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (4).png,0.7,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (5).png,0.7,7,1,6
+Gemini_Generated_Image_80cpjg80cpjg80cp (6).png,0.7,11,8,3
+Gemini_Generated_Image_80cpjg80cpjg80cp (7).png,0.7,2,2,0
+Gemini_Generated_Image_80cpjg80cpjg80cp (8).png,0.7,0,0,0
+Gemini_Generated_Image_80cpjg80cpjg80cp.png,0.7,4,4,0
+Gemini_Generated_Image_yf9z4dyf9z4dyf9z.png,0.7,9,3,6
+Modern Warehouse Team Portrait.png,0.7,3,3,0
+pexels-iban-lopez-luna-2159602676-37785848.jpg,0.7,5,4,1
+pexels-tiger-lily-4480983.jpg,0.7,3,3,0
+pexels-tiger-lily-4481258.jpg,0.7,3,1,2
+pexels-tiger-lily-4483558.jpg,0.7,3,0,3
+pexels-tiger-lily-4487383.jpg,0.7,2,2,0
+pexels-tima-miroshnichenko-6169668.jpg,0.7,2,2,0
+pexels-willians-huerta-2157111846-36398150.jpg,0.7,1,0,1
+Warehouse Team of Ten at Work.png,0.7,10,10,0
