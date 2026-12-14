@@ -80,16 +80,19 @@ The maximum people count and default model thresholds are configurable through e
 ```text
 image_inspection-api/
 ├── app/
-│   ├── main.py
+│   ├── main.py              # app start, table creation, /health
 │   ├── db/
-│   │   ├── database.py
-│   │   └── models.py
+│   │   ├── database.py      # engine, session, get_db dependency
+│   │   ├── models.py        # Inspection and Detection tables
+│   │   └── crud.py          # all database queries
 │   ├── ml/
-│   │   └── yolo_model.py
+│   │   └── yolo_model.py    # YOLO wrapper (loaded once) and business rule
 │   ├── routes/
-│   │   └── inspections.py
+│   │   └── inspections.py   # endpoint handlers (HTTP only)
 │   └── schemas/
+│       └── inspection.py    # Pydantic request and response models
 ├── data/
+│   ├── README.md            # image sources and licences
 │   ├── ground_truth.csv
 │   └── samples/
 ├── eval/
@@ -149,17 +152,13 @@ Replace the database connection details with valid PostgreSQL credentials.
 
 The current database connection uses SSL for Neon PostgreSQL.
 
-### Initialize database tables
-
-```powershell
-python -c "from app.db.database import Base, engine; import app.db.models; Base.metadata.create_all(bind=engine)"
-```
-
-### Start the application
+### Start the application (one command)
 
 ```powershell
 python -m uvicorn app.main:app --reload
 ```
+
+On startup the application creates any missing database tables and loads the YOLO model once. `yolo11n.pt` is downloaded automatically on the first run.
 
 ### Swagger Documentation
 
@@ -452,26 +451,35 @@ Increasing the confidence threshold generally removes low-confidence detections.
 
 This may increase precision by reducing false positives, but it may decrease recall by removing valid detections.
 
-The evaluation results show that increasing confidence reduced people-count accuracy on this dataset.
+The ground truth has people counts per image, not boxes, so true precision and recall cannot be computed exactly. The table below uses the counts as a proxy, built from `eval/outputs/evaluation_results.csv` (20 images, 80 people in total):
 
-| Confidence | MAE | Exact Match Accuracy |
-|---|---:|---:|
-| 0.25 | 0.40 | 75% |
-| 0.50 | 0.60 | 65% |
-| 0.70 | 1.25 | 50% |
+| Confidence | People predicted (of 80) | Count recall ≈ predicted / actual | Images over-counted (extra people) | Images under-counted (missed people) | MAE | Exact Match |
+|---|---:|---:|---:|---:|---:|---:|
+| 0.25 | 72 | 90% | 0 | 5 | 0.40 | 75% |
+| 0.50 | 68 | 85% | 0 | 7 | 0.60 | 65% |
+| 0.70 | 55 | 69% | 0 | 10 | 1.25 | 50% |
 
-Precision and recall were not directly measured because the dataset contains image-level people counts rather than ground truth bounding-box annotations.
+What the table shows:
 
-### What does YOLO output?
+- **Recall falls** as the threshold rises: the model finds 72, then 68, then 55 of the 80 people, and the number of images with missed people doubles from 5 to 10.
+- **Precision is already high** at 0.25: no image is over-counted at any threshold, so raising the threshold removes no false positives here. It only throws away real people.
+- So on this dataset a higher threshold buys no extra precision and costs a lot of recall. This is why 0.25 is the default.
 
-YOLO returns object detection results containing:
+### What does YOLO output for one image, and what does the code do with it?
 
-- Class ID
-- Class name
-- Confidence score
-- Bounding-box coordinates
+`model.predict()` returns a list with one `Results` object per image. Its `boxes` attribute holds N detections that have already passed the confidence threshold and NMS:
 
-The application converts the model output into Python dictionaries, calculates the people count, evaluates safety rules, and stores the inspection and detection records in PostgreSQL.
+- `boxes.xyxy`: an N×4 tensor of box corners `(x1, y1, x2, y2)` in pixels of the original image
+- `boxes.conf`: N confidence scores between 0 and 1
+- `boxes.cls`: N class ids from the 80 COCO classes (e.g. `0` = person, `5` = bus)
+- `results[0].speed`: preprocess, inference and postprocess time in ms
+
+What `run_detection()` in `app/ml/yolo_model.py` does before saving:
+
+1. Converts each class id to its name with `model.names` (e.g. `0` → `"person"`).
+2. Converts each box's tensors to plain Python floats and builds a dict `{class_name, confidence, x1, y1, x2, y2, source: "model"}`.
+3. Applies the business rule in `evaluate_status()`: counts `person` boxes, checks for any vehicle class (car, truck, bus, motorcycle), and sets `needs_review` if people > `MAX_PEOPLE` or a person and a vehicle are both present.
+4. The route measures the wall-clock time of this call as `inference_ms`. `app/db/crud.py` then saves one `Inspection` row and one `Detection` row per box in a single transaction.
 
 ### What is MAE?
 
@@ -487,23 +495,28 @@ Exact-match accuracy is the percentage of images for which the predicted people 
 
 Pytest and FastAPI TestClient are used for automated API testing.
 
-The current automated tests cover:
+A pytest fixture uploads `data/samples/bus.jpg` to create a fresh inspection for each test that needs one, and deletes it afterwards. The tests do not depend on existing records.
 
-- Health endpoint.
-- Retrieve all inspections.
-- Retrieve an inspection by ID.
-- Handle an unknown inspection ID.
-- Filter inspections by status.
+The 12 tests cover:
+
+| Area | Tests |
+|---|---|
+| Create | upload bus.jpg → 201, 4 people, `needs_review`, inference time stored |
+| Read | list inspections, get one by id, filter by status, health check |
+| Update | PUT camera name / notes / status; PATCH a detection (marked `source=human`, people count updated) |
+| Delete | DELETE inspection → 204 then 404; DELETE a detection (people count updated) |
+| Reanalyze | re-run at conf 0.25 keeps the correct people count and status |
+| Errors | unknown id → 404, `.txt` upload → 415, corrupted `.jpg` → 422 |
 
 Run tests using:
 
 ```powershell
-python -m pytest tests/test_api.py -v
+python -m pytest tests -v
 ```
 
-Initial test results: 5 passed.
+Result: 12 passed.
 
-The current tests require an available database and an existing inspection record. Isolated test fixtures and automated write-operation coverage are planned improvements.
+The tests use the database configured in `.env`; they create and delete their own records.
 
 ## 18. Model Limitations
 
@@ -516,28 +529,41 @@ The current tests require an available database and an existing inspection recor
 - The evaluation dataset is small and includes synthetic images.
 - Model performance has not been validated for production safety applications.
 
-## 19. Future Improvements
+## 19. Assumptions
+
+- "Person" and "vehicle" use the pretrained COCO classes: `person`, and `car`, `truck`, `bus`, `motorcycle`. Forklifts and pallet trucks have no COCO class, so they are not counted as vehicles.
+- `inference_ms` stored in the database is the wall-clock time of `run_detection()`, including YOLO pre- and post-processing. The benchmark in section 13 reports model-only inference time, so the stored value is a little higher.
+- The ground-truth people counts were made by hand; a person counts if any clearly recognisable part of them is visible.
+- On reanalysis, human-corrected detections are kept as they are, even if a new model detection overlaps the same object.
+- A detection's class can be changed to any string; it is not restricted to COCO class names.
+- An inspection manually set to `reviewed` keeps that status when detections are corrected or the image is reanalyzed; people count is still updated.
+- The annotated image (`annotated=true`) is drawn by running the model again at the inspection's stored threshold, so it shows model boxes, not human corrections.
+- Uploaded images are stored on the local disk in `uploads/`; only the file name is stored in the database.
+- The file type is checked by extension (`.jpg`, `.jpeg`, `.png`) and the content is checked with Pillow, so a corrupt file returns 422 instead of crashing.
+
+## 20. Future Improvements
 
 - Fine-tune YOLO using warehouse-specific images.
 - Add forklift-specific object detection.
 - Improve small-object detection using higher image resolution.
 - Evaluate precision, recall, F1-score, and mAP using bounding-box annotations.
-- Expand automated CRUD test coverage.
-- Introduce isolated test database fixtures.
+- Run tests against a separate test database.
+- Add a Dockerfile and docker-compose.yml (API + PostgreSQL).
+- Draw annotated images from the stored (human-corrected) detections instead of re-running the model.
 - Add authentication and authorization.
 - Improve reconciliation of human and model detections.
 - Introduce cloud-based image storage.
 - Evaluate the model on a larger real-world dataset.
 
-## 20. AI Assistance Declaration
+## 21. AI Assistance Declaration
 
-ChatGPT was used during development for application architecture guidance, code generation, debugging, testing guidance, and documentation.
-
-Gemini-generated images were included in the evaluation dataset.
+- **ChatGPT**: application architecture guidance, code generation, debugging, testing guidance and documentation.
+- **Claude Code**: code comments and docstrings; review of the project against the assessment requirements; separating database queries into `app/db/crud.py`; Pydantic response schemas; creating tables at startup; pinning `requirements.txt`; fixing the people-count refresh after deleting a detection and after reanalysis (with two new tests); README and `data/README.md` updates.
+- **Gemini and ChatGPT**: generated some of the evaluation images (see `data/README.md`).
 
 The application was implemented and executed locally, and API responses, database connectivity, model evaluation, and benchmark results were verified during development.
 
-## 21. Conclusion
+## 22. Conclusion
 
 The Image Inspection API demonstrates the integration of a pretrained computer vision model with FastAPI and PostgreSQL.
 
@@ -547,9 +573,4 @@ On the 20-image evaluation dataset, YOLO11n achieved 75% exact-match people-coun
 
 The average CPU model inference time was 56.84 milliseconds.
 
-Automated Test Results: 10 passed, 0 failed.
-Execution Time: 29.36 seconds.
-
-Automated tests cover inspection creation, retrieval,
-update, deletion, filtering, health checks,
-invalid file formats and corrupted images.
+Automated test results: 12 passed, 0 failed (see section 17).

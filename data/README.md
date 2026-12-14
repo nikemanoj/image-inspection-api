@@ -4,11 +4,17 @@
 
 The evaluation dataset contains 20 images used to evaluate the people-counting performance of the pretrained YOLO11n model.
 
-## Image Sources
+## Image Sources and Licences
 
-- AI-generated warehouse images created using Gemini and ChatGPT.
-- Real-world images obtained from Pexels.
-- Sample bus image provided by Ultralytics.
+All images are in `samples/`. No confidential or company data is used.
+
+| Image set | Files | Count | Source | Licence |
+|---|---|---:|---|---|
+| Pexels photos | `pexels-*.jpg` | 7 | [pexels.com](https://www.pexels.com); the photographer name and photo id are in each file name | [Pexels License](https://www.pexels.com/license/): free to use, no attribution required |
+| Gemini images | `Gemini_Generated_Image_*.png` | 10 | Generated with Google Gemini for this assessment | AI-generated, no third-party rights; use governed by the Google Gemini terms of service |
+| ChatGPT images | `Modern Warehouse Team Portrait.png`, `Warehouse Team of Ten at Work.png` | 2 | Generated with ChatGPT (OpenAI) for this assessment | AI-generated, no third-party rights; use governed by the OpenAI terms of use |
+| Ultralytics sample | `bus.jpg` | 1 | Ultralytics sample image (`ultralytics/assets/bus.jpg`) | Distributed with the Ultralytics repository under AGPL-3.0 |
+| **Total** | | **20** | | |
 
 ## Ground Truth
 
