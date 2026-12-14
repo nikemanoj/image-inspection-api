@@ -1,4 +1,24 @@
+"""
+All API endpoints for inspections, detections and statistics.
 
+This layer only handles HTTP: input validation, file handling and error
+responses. Database work is in app/db/crud.py and the YOLO model and
+business rule are in app/ml/yolo_model.py.
+
+Endpoints:
+ 1. POST   /inspections                    upload an image and run YOLO
+ 2. GET    /inspections                    list inspections (filters + paging)
+ 3. GET    /inspections/{id}               one inspection with its detections
+ 4. GET    /inspections/{id}/image         original or annotated image
+ 5. PUT    /inspections/{id}               update camera name, notes, status
+ 6. PATCH  /detections/{id}                correct a detection's class
+ 7. DELETE /detections/{id}                delete a false positive detection
+ 8. POST   /inspections/{id}/reanalyze     run YOLO again on the stored image
+ 9. DELETE /inspections/{id}               delete inspection and its image files
+10. GET    /stats                          overall statistics
+"""
+
+from datetime import datetime
 from pathlib import Path
 from io import BytesIO
 import uuid
@@ -13,91 +33,98 @@ from fastapi import (
     UploadFile,
     File,
     Form,
+    Query,
     Depends,
     HTTPException
 )
 from fastapi.responses import FileResponse
-#from pydantic import BaseModel
-from app.schemas.inspection import (
-    UpdateInspectionRequest,
-    UpdateDetectionRequest
-)
-from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.db.database import SessionLocal
-from app.db.models import Inspection, Detection
-
+from app.db import crud
+from app.db.database import get_db
+from app.db.models import Inspection
+from app.schemas.inspection import (
+    UpdateInspectionRequest,
+    UpdateDetectionRequest,
+    InspectionOut,
+    InspectionDetailOut,
+    InspectionListOut,
+    InspectionCreateOut,
+    InspectionUpdateOut,
+    DetectionOut,
+    DetectionUpdateOut,
+    ReanalyzeOut,
+    StatsOut
+)
 from app.ml.yolo_model import (
     run_detection,
     model,
     DEFAULT_CONFIDENCE,
-    DEFAULT_IOU,
-    MAX_PEOPLE,
-    VEHICLE_CLASSES
+    DEFAULT_IOU
 )
 
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
 
+# Folder where uploaded images (and annotated copies) are stored
 UPLOAD_DIR = Path("uploads")
 UPLOAD_DIR.mkdir(exist_ok=True)
 
+# Maximum upload size: 5 MB
 MAX_FILE_SIZE = 5 * 1024 * 1024
 
 ALLOWED_EXTENSIONS = [".jpg", ".jpeg", ".png"]
 
+# Valid values for Inspection.status
 ALLOWED_STATUSES = ["new", "needs_review", "reviewed"]
 
 
-
-
 # =====================================
-# DATABASE DEPENDENCY
+# HELPERS
 # =====================================
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+def get_inspection_or_404(db: Session, inspection_id: int) -> Inspection:
+    """Return the inspection, or raise HTTP 404 if it does not exist."""
+    inspection = crud.get_inspection(db, inspection_id)
 
-
-# =====================================
-# HELPER: UPDATE INSPECTION STATUS
-# =====================================
-
-def update_inspection_status(db: Session, inspection: Inspection):
-
-    detections = db.query(Detection).filter(
-        Detection.inspection_id == inspection.id
-    ).all()
-
-    people_count = sum(
-        1 for item in detections
-        if item.class_name == "person"
-    )
-
-    vehicle_detected = any(
-        item.class_name in VEHICLE_CLASSES
-        for item in detections
-    )
-
-    person_detected = people_count > 0
-
-    needs_review = (
-        people_count > MAX_PEOPLE
-        or (person_detected and vehicle_detected)
-    )
-
-    inspection.people_count = people_count
-
-    if inspection.status != "reviewed":
-        inspection.status = (
-            "needs_review" if needs_review else "new"
+    if not inspection:
+        raise HTTPException(
+            status_code=404,
+            detail="Inspection not found"
         )
+
+    return inspection
+
+
+def validate_confidence(conf: float):
+    """Raise HTTP 422 unless 0 < conf <= 1."""
+    if not 0 < conf <= 1:
+        raise HTTPException(
+            status_code=422,
+            detail="Confidence must be between 0 and 1"
+        )
+
+
+def timed_detection(image_path: Path, conf: float) -> tuple[dict, float]:
+    """
+    Run YOLO on an image and measure how long it takes.
+
+    Returns:
+        tuple (run_detection() result, elapsed time in milliseconds).
+    """
+    start_time = time.perf_counter()
+
+    result = run_detection(
+        str(image_path),
+        confidence=conf
+    )
+
+    inference_ms = (
+        time.perf_counter() - start_time
+    ) * 1000
+
+    return result, inference_ms
 
 
 # =====================================
@@ -105,14 +132,35 @@ def update_inspection_status(db: Session, inspection: Inspection):
 # UPLOAD IMAGE AND RUN YOLO
 # =====================================
 
-@router.post("/inspections", status_code=201)
+@router.post(
+    "/inspections",
+    status_code=201,
+    response_model=InspectionCreateOut
+)
 async def create_inspection(
     file: UploadFile = File(...),
     camera_name: str | None = Form(None),
     conf: float = Form(DEFAULT_CONFIDENCE),
     db: Session = Depends(get_db)
 ):
+    """
+    Upload an image, run YOLO on it and save the inspection.
 
+    Form fields:
+        file:        JPG, JPEG or PNG image, up to 5 MB
+        camera_name: optional name of the camera that took the image
+        conf:        confidence threshold between 0 and 1
+
+    Validates the file, saves it under uploads/ with a unique name, runs
+    detection, then stores the inspection and all its detections in one
+    transaction. On any failure the transaction is rolled back and the
+    saved file is deleted.
+
+    Errors: 415 wrong file type, 413 file too large, 422 invalid input or
+    corrupted image, 500 detection or database failure.
+    """
+
+    # --- Validate the upload before doing any work ---
     extension = Path(file.filename or "").suffix.lower()
 
     if extension not in ALLOWED_EXTENSIONS:
@@ -121,11 +169,7 @@ async def create_inspection(
             detail="Only JPG, JPEG and PNG images are allowed"
         )
 
-    if not 0 < conf <= 1:
-        raise HTTPException(
-            status_code=422,
-            detail="Confidence must be between 0 and 1"
-        )
+    validate_confidence(conf)
 
     contents = await file.read()
 
@@ -141,6 +185,7 @@ async def create_inspection(
             detail="Image size must not exceed 5 MB"
         )
 
+    # Check the bytes are a real image, not just a file with an image extension
     try:
         Image.open(BytesIO(contents)).verify()
     except Exception:
@@ -149,6 +194,7 @@ async def create_inspection(
             detail="Invalid or corrupted image"
         )
 
+    # Use a random UUID as the file name so uploads never overwrite each other
     unique_filename = f"{uuid.uuid4()}{extension}"
     image_path = UPLOAD_DIR / unique_filename
 
@@ -156,45 +202,16 @@ async def create_inspection(
         with open(image_path, "wb") as image_file:
             image_file.write(contents)
 
-        start_time = time.perf_counter()
+        result, inference_ms = timed_detection(image_path, conf)
 
-        result = run_detection(
-            str(image_path),
-            confidence=conf
-        )
-
-        inference_ms = (
-            time.perf_counter() - start_time
-        ) * 1000
-
-        inspection = Inspection(
+        inspection = crud.create_inspection(
+            db,
             filename=unique_filename,
             camera_name=camera_name,
-            status=result["status"],
-            people_count=result["people_count"],
-            conf_threshold=conf,
-            model_name=result["model_name"],
+            conf=conf,
+            result=result,
             inference_ms=inference_ms
         )
-
-        db.add(inspection)
-        db.flush()
-
-        for item in result["detections"]:
-            detection = Detection(
-                inspection_id=inspection.id,
-                class_name=item["class_name"],
-                confidence=item["confidence"],
-                x1=item["x1"],
-                y1=item["y1"],
-                x2=item["x2"],
-                y2=item["y2"],
-                source="model"
-            )
-            db.add(detection)
-
-        db.commit()
-        db.refresh(inspection)
 
         return {
             "message": "Inspection created successfully",
@@ -210,6 +227,7 @@ async def create_inspection(
         }
 
     except Exception as e:
+        # Undo database changes and remove the saved file so nothing is left half-done
         db.rollback()
 
         if image_path.exists():
@@ -228,73 +246,44 @@ async def create_inspection(
 # GET ALL INSPECTIONS
 # =====================================
 
-
-from datetime import datetime
-
-@router.get("/inspections")
+@router.get("/inspections", response_model=InspectionListOut)
 def get_inspections(
-    limit: int = 10,
-    offset: int = 0,
+    limit: int = Query(10, ge=1, le=100),
+    offset: int = Query(0, ge=0),
     status: str | None = None,
     class_name: str | None = None,
-    min_people: int | None = None,
+    min_people: int | None = Query(None, ge=0),
     created_after: datetime | None = None,
     db: Session = Depends(get_db)
 ):
-    query = db.query(Inspection)
+    """
+    List inspections, newest first, with optional filters and pagination.
 
-    if status:
-        query = query.filter(Inspection.status == status)
+    Query parameters:
+        limit, offset:  page size (1-100) and how many records to skip
+        status:         only inspections with this status
+        class_name:     only inspections with at least one detection of this class
+        min_people:     only inspections with at least this many people
+        created_after:  only inspections created on or after this date/time
 
-    if min_people is not None:
-        query = query.filter(
-            Inspection.people_count >= min_people
-        )
-
-    if created_after:
-        query = query.filter(
-            Inspection.created_at >= created_after
-        )
-
-    if class_name:
-        query = query.join(
-            Detection,
-            Detection.inspection_id == Inspection.id
-        ).filter(
-            Detection.class_name == class_name
-        ).distinct()
-
-    total_records = query.count()
-
-    inspections = (
-        query.order_by(Inspection.id.desc())
-        .offset(offset)
-        .limit(limit)
-        .all()
+    Returns the total number of matching records plus the requested page.
+    """
+    total_records, inspections = crud.list_inspections(
+        db,
+        limit=limit,
+        offset=offset,
+        status=status,
+        class_name=class_name,
+        min_people=min_people,
+        created_after=created_after
     )
 
     return {
         "total_records": total_records,
         "limit": limit,
         "offset": offset,
-        "inspections": [
-            {
-                "id": item.id,
-                "filename": item.filename,
-                "camera_name": item.camera_name,
-                "status": item.status,
-                "notes": item.notes,
-                "people_count": item.people_count,
-                "conf_threshold": item.conf_threshold,
-                "model_name": item.model_name,
-                "inference_ms": item.inference_ms,
-                "created_at": item.created_at,
-                "updated_at": item.updated_at
-            }
-            for item in inspections
-        ]
+        "inspections": inspections
     }
-
 
 
 # =====================================
@@ -302,52 +291,31 @@ def get_inspections(
 # GET SINGLE INSPECTION
 # =====================================
 
-@router.get("/inspections/{inspection_id}")
+@router.get(
+    "/inspections/{inspection_id}",
+    response_model=InspectionDetailOut
+)
 def get_inspection(
     inspection_id: int,
     db: Session = Depends(get_db)
 ):
+    """
+    Get one inspection with all of its detections.
 
-    inspection = db.query(Inspection).filter(
-        Inspection.id == inspection_id
-    ).first()
+    Returns 404 if the inspection does not exist.
+    """
+    inspection = get_inspection_or_404(db, inspection_id)
 
-    if not inspection:
-        raise HTTPException(
-            status_code=404,
-            detail="Inspection not found"
-        )
+    detections = crud.get_detections(db, inspection_id)
 
-    detections = db.query(Detection).filter(
-        Detection.inspection_id == inspection_id
-    ).all()
-
-    return {
-        "id": inspection.id,
-        "filename": inspection.filename,
-        "camera_name": inspection.camera_name,
-        "status": inspection.status,
-        "notes": inspection.notes,
-        "people_count": inspection.people_count,
-        "conf_threshold": inspection.conf_threshold,
-        "model_name": inspection.model_name,
-        "inference_ms": inspection.inference_ms,
-        "created_at": inspection.created_at,
-        "updated_at": inspection.updated_at,
-        "detections": [
-            {
-                "id": item.id,
-                "class_name": item.class_name,
-                "confidence": item.confidence,
-                "x1": item.x1,
-                "y1": item.y1,
-                "x2": item.x2,
-                "y2": item.y2,
-                "source": item.source
-            }
+    # Inspection fields plus its detections, ordered by id
+    return InspectionDetailOut(
+        **InspectionOut.model_validate(inspection).model_dump(),
+        detections=[
+            DetectionOut.model_validate(item)
             for item in detections
         ]
-    }
+    )
 
 
 # =====================================
@@ -361,16 +329,18 @@ def get_inspection_image(
     annotated: bool = False,
     db: Session = Depends(get_db)
 ):
+    """
+    Return the inspection's image file.
 
-    inspection = db.query(Inspection).filter(
-        Inspection.id == inspection_id
-    ).first()
+    With annotated=false (default) returns the original upload. With
+    annotated=true runs YOLO again at the inspection's confidence threshold,
+    draws the bounding boxes, saves the result as <name>_annotated.jpg in
+    uploads/ and returns it.
 
-    if not inspection:
-        raise HTTPException(
-            status_code=404,
-            detail="Inspection not found"
-        )
+    Errors: 404 if the inspection or image file is missing,
+    500 if the annotated image cannot be created.
+    """
+    inspection = get_inspection_or_404(db, inspection_id)
 
     original_path = UPLOAD_DIR / inspection.filename
 
@@ -390,6 +360,7 @@ def get_inspection_image(
             iou=DEFAULT_IOU
         )
 
+        # plot() returns a copy of the image with boxes and labels drawn on it
         annotated_image = results[0].plot()
 
         annotated_path = (
@@ -421,40 +392,40 @@ def get_inspection_image(
 # UPDATE INSPECTION
 # =====================================
 
-@router.put("/inspections/{inspection_id}")
+@router.put(
+    "/inspections/{inspection_id}",
+    response_model=InspectionUpdateOut
+)
 def update_inspection(
     inspection_id: int,
     request: UpdateInspectionRequest,
     db: Session = Depends(get_db)
 ):
+    """
+    Update an inspection's camera name, notes and/or status.
 
-    inspection = db.query(Inspection).filter(
-        Inspection.id == inspection_id
-    ).first()
+    Only fields sent in the request body are changed. Status must be one of
+    ALLOWED_STATUSES. Returns 404 if the inspection does not exist and 422
+    for an invalid status.
+    """
+    inspection = get_inspection_or_404(db, inspection_id)
 
-    if not inspection:
+    if (
+        request.status is not None
+        and request.status not in ALLOWED_STATUSES
+    ):
         raise HTTPException(
-            status_code=404,
-            detail="Inspection not found"
+            status_code=422,
+            detail="Invalid inspection status"
         )
 
-    if request.status is not None:
-        if request.status not in ALLOWED_STATUSES:
-            raise HTTPException(
-                status_code=422,
-                detail="Invalid inspection status"
-            )
-
-        inspection.status = request.status
-
-    if request.camera_name is not None:
-        inspection.camera_name = request.camera_name
-
-    if request.notes is not None:
-        inspection.notes = request.notes
-
-    db.commit()
-    db.refresh(inspection)
+    inspection = crud.update_inspection(
+        db,
+        inspection,
+        camera_name=request.camera_name,
+        notes=request.notes,
+        status=request.status
+    )
 
     return {
         "message": "Inspection updated successfully",
@@ -470,16 +441,23 @@ def update_inspection(
 # CORRECT DETECTION
 # =====================================
 
-@router.patch("/detections/{detection_id}")
+@router.patch(
+    "/detections/{detection_id}",
+    response_model=DetectionUpdateOut
+)
 def update_detection(
     detection_id: int,
     request: UpdateDetectionRequest,
     db: Session = Depends(get_db)
 ):
+    """
+    Correct the class of a detection (for example "car" -> "truck").
 
-    detection = db.query(Detection).filter(
-        Detection.id == detection_id
-    ).first()
+    Marks the detection as source="human" so reanalysis will not remove it,
+    then recalculates the parent inspection's people count and status.
+    Returns 404 if the detection does not exist.
+    """
+    detection = crud.get_detection(db, detection_id)
 
     if not detection:
         raise HTTPException(
@@ -487,18 +465,11 @@ def update_detection(
             detail="Detection not found"
         )
 
-    detection.class_name = request.class_name
-    detection.source = "human"
-
-    inspection = db.query(Inspection).filter(
-        Inspection.id == detection.inspection_id
-    ).first()
-
-    if inspection:
-        update_inspection_status(db, inspection)
-
-    db.commit()
-    db.refresh(detection)
+    detection = crud.correct_detection(
+        db,
+        detection,
+        request.class_name
+    )
 
     return {
         "message": "Detection corrected successfully",
@@ -521,10 +492,13 @@ def delete_detection(
     detection_id: int,
     db: Session = Depends(get_db)
 ):
+    """
+    Delete a wrong detection (false positive).
 
-    detection = db.query(Detection).filter(
-        Detection.id == detection_id
-    ).first()
+    Then recalculates the parent inspection's people count and status.
+    Returns 204 with no body, or 404 if the detection does not exist.
+    """
+    detection = crud.get_detection(db, detection_id)
 
     if not detection:
         raise HTTPException(
@@ -532,16 +506,7 @@ def delete_detection(
             detail="Detection not found"
         )
 
-    inspection = db.query(Inspection).filter(
-        Inspection.id == detection.inspection_id
-    ).first()
-
-    db.delete(detection)
-
-    if inspection:
-        update_inspection_status(db, inspection)
-
-    db.commit()
+    crud.delete_detection(db, detection)
 
     return None
 
@@ -551,28 +516,29 @@ def delete_detection(
 # RUN YOLO AGAIN
 # =====================================
 
-@router.post("/inspections/{inspection_id}/reanalyze")
+@router.post(
+    "/inspections/{inspection_id}/reanalyze",
+    response_model=ReanalyzeOut
+)
 def reanalyze_inspection(
     inspection_id: int,
     conf: float = DEFAULT_CONFIDENCE,
     db: Session = Depends(get_db)
 ):
+    """
+    Run YOLO again on a stored image, optionally with a new confidence threshold.
 
-    inspection = db.query(Inspection).filter(
-        Inspection.id == inspection_id
-    ).first()
+    Replaces only the model-generated detections; detections corrected by a
+    person (source="human") are kept. Updates the threshold, model name and
+    inference time, recalculates people count and status, and returns the
+    final list of detections.
 
-    if not inspection:
-        raise HTTPException(
-            status_code=404,
-            detail="Inspection not found"
-        )
+    Errors: 404 if the inspection or image file is missing, 422 for an
+    invalid confidence, 500 if detection or the database update fails.
+    """
+    inspection = get_inspection_or_404(db, inspection_id)
 
-    if not 0 < conf <= 1:
-        raise HTTPException(
-            status_code=422,
-            detail="Confidence must be between 0 and 1"
-        )
+    validate_confidence(conf)
 
     image_path = UPLOAD_DIR / inspection.filename
 
@@ -583,52 +549,15 @@ def reanalyze_inspection(
         )
 
     try:
-        start_time = time.perf_counter()
+        result, inference_ms = timed_detection(image_path, conf)
 
-        result = run_detection(
-            str(image_path),
-            confidence=conf
+        final_detections = crud.replace_model_detections(
+            db,
+            inspection,
+            conf=conf,
+            result=result,
+            inference_ms=inference_ms
         )
-
-        inference_ms = (
-            time.perf_counter() - start_time
-        ) * 1000
-
-        # Remove only model-generated detections.
-        # Keep human-corrected detections.
-
-        db.query(Detection).filter(
-            Detection.inspection_id == inspection_id,
-            Detection.source == "model"
-        ).delete(synchronize_session=False)
-
-        db.flush()
-
-        for item in result["detections"]:
-            detection = Detection(
-                inspection_id=inspection_id,
-                class_name=item["class_name"],
-                confidence=item["confidence"],
-                x1=item["x1"],
-                y1=item["y1"],
-                x2=item["x2"],
-                y2=item["y2"],
-                source="model"
-            )
-            db.add(detection)
-
-        inspection.conf_threshold = conf
-        inspection.model_name = result["model_name"]
-        inspection.inference_ms = inference_ms
-
-        update_inspection_status(db, inspection)
-
-        db.commit()
-        db.refresh(inspection)
-
-        final_detections = db.query(Detection).filter(
-            Detection.inspection_id == inspection_id
-        ).all()
 
         return {
             "message": "Inspection reanalyzed successfully",
@@ -637,15 +566,7 @@ def reanalyze_inspection(
             "people_count": inspection.people_count,
             "status": inspection.status,
             "inference_ms": inspection.inference_ms,
-            "detections": [
-                {
-                    "id": item.id,
-                    "class_name": item.class_name,
-                    "confidence": item.confidence,
-                    "source": item.source
-                }
-                for item in final_detections
-            ]
+            "detections": final_detections
         }
 
     except Exception as e:
@@ -672,16 +593,14 @@ def delete_inspection(
     inspection_id: int,
     db: Session = Depends(get_db)
 ):
+    """
+    Delete an inspection, its detections and its image files.
 
-    inspection = db.query(Inspection).filter(
-        Inspection.id == inspection_id
-    ).first()
-
-    if not inspection:
-        raise HTTPException(
-            status_code=404,
-            detail="Inspection not found"
-        )
+    Detections are removed by the database cascade. The original image and
+    any annotated copy are deleted from uploads/ after the commit succeeds.
+    Returns 204 with no body, or 404 if the inspection does not exist.
+    """
+    inspection = get_inspection_or_404(db, inspection_id)
 
     image_path = UPLOAD_DIR / inspection.filename
 
@@ -690,9 +609,9 @@ def delete_inspection(
         f"{image_path.stem}_annotated.jpg"
     )
 
-    db.delete(inspection)
-    db.commit()
+    crud.delete_inspection(db, inspection)
 
+    # Delete files only after the database delete has succeeded
     if image_path.exists():
         image_path.unlink()
 
@@ -707,60 +626,19 @@ def delete_inspection(
 # INSPECTION STATISTICS
 # =====================================
 
-@router.get("/stats")
+@router.get("/stats", response_model=StatsOut)
 def get_stats(
     db: Session = Depends(get_db)
 ):
+    """
+    Overall statistics across all inspections.
 
+    Returns the total number of inspections, how many need review, the
+    number of detections per class and the average detection confidence
+    (0 if there are no detections). Returns 500 if a query fails.
+    """
     try:
-        # Total inspections
-        total_inspections = (
-            db.query(func.count(Inspection.id)).scalar()
-            or 0
-        )
-
-        # Inspections requiring review
-        needs_review_count = (
-            db.query(func.count(Inspection.id))
-            .filter(Inspection.status == "needs_review")
-            .scalar()
-            or 0
-        )
-
-        # Detections grouped by class
-        detection_results = (
-            db.query(
-                Detection.class_name,
-                func.count(Detection.id)
-            )
-            .group_by(Detection.class_name)
-            .all()
-        )
-
-        detections_per_class = {
-            class_name: count
-            for class_name, count in detection_results
-        }
-
-        # Average confidence
-        average_confidence = (
-            db.query(func.avg(Detection.confidence))
-            .scalar()
-        )
-
-        if average_confidence is None:
-            average_confidence = 0
-        else:
-            average_confidence = round(
-                float(average_confidence), 4
-            )
-
-        return {
-            "total_inspections": total_inspections,
-            "needs_review_count": needs_review_count,
-            "detections_per_class": detections_per_class,
-            "average_confidence": average_confidence
-        }
+        return crud.get_stats(db)
 
     except Exception as e:
         logger.exception("Stats API failed")
